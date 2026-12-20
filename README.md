@@ -1,4 +1,27 @@
-# Home Assistant Companion for Android
+# Home Assistant Companion for Android, with UnifiedPush
+
+> **This is an unofficial fork.** It is the official Home Assistant Companion app with one addition: notifications can be delivered through a [UnifiedPush](https://unifiedpush.org) distributor (for example ntfy) instead of Google Firebase. It is meant for de-Googled phones and anyone who wants push without Google.
+
+## Why this fork exists
+
+UnifiedPush support was proposed upstream in [home-assistant/android#7555](https://github.com/home-assistant/android/pull/7555). The maintainers closed it because they plan to rework the whole `mobile_app` integration and the notification system from scratch, and don't want to add another push path to the integration they intend to replace. UnifiedPush is being considered for that rework; progress is tracked in [home-assistant/android#7955](https://github.com/home-assistant/android/issues/7955).
+
+Until an official variant arrives, I use this build myself and keep it up to date with upstream. Bug reports and questions are welcome in the [issues](../../issues), and I'll respond. Once the official app supports UnifiedPush, this fork will point there and stop being maintained.
+
+## Installing
+
+Download the APK from the [releases](../../releases). It is the `minimal` flavor (no Google Play Services) and:
+
+- uses its own package ID, `io.homeassistant.companion.android.minimal.unifiedpush`, so it installs next to the official app and has to be set up from scratch
+- is signed with my own key, not Home Assistant's, and updates only when you install a newer release from here
+- needs a UnifiedPush distributor app on the phone; pick it under Settings in the app
+- works with a stock Home Assistant server, which must be able to reach your distributor's push server
+
+Everything below is the upstream README.
+
+---
+
+## Home Assistant Companion for Android
 
 [![Build Status](https://github.com/home-assistant/android/actions/workflows/onPush.yml/badge.svg)](https://github.com/home-assistant/android/actions/workflows/onPush.yml)
 [![E2E Status](https://github.com/home-assistant/android/actions/workflows/e2e.yml/badge.svg)](https://github.com/home-assistant/android/actions/workflows/e2e.yml)
