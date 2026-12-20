@@ -15,7 +15,8 @@ Download the APK from the [releases](../../releases). It is the `minimal` flavor
 - uses its own package ID, `io.homeassistant.companion.android.minimal.unifiedpush`, so it installs next to the official app and has to be set up from scratch
 - is signed with my own key, not Home Assistant's, and updates only when you install a newer release from here
 - needs a UnifiedPush distributor app on the phone; pick it under Settings in the app
-- works with a stock Home Assistant server, which must be able to reach your distributor's push server
+- works with a stock Home Assistant server and [ntfy](https://ntfy.sh) as the distributor; the server must be able to reach the ntfy server
+- does not work with stricter distributors such as Sunup yet: Home Assistant Core posts plain JSON to the push endpoint, while they require an encrypted WebPush request (RFC 8291). The app already hands its WebPush keys to Core, so this needs a change on the Core side, not in the app
 
 ## Building it yourself
 
