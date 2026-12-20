@@ -4,7 +4,7 @@
 
 ## Why this fork exists
 
-UnifiedPush support was proposed upstream in [home-assistant/android#7555](https://github.com/home-assistant/android/pull/7555). The maintainers closed it because they plan to rework the whole `mobile_app` integration and the notification system from scratch, and don't want to add another push path to the integration they intend to replace. UnifiedPush is being considered for that rework; progress is tracked in [home-assistant/android#7955](https://github.com/home-assistant/android/issues/7955).
+UnifiedPush support was proposed upstream in [home-assistant/android#7555](https://github.com/home-assistant/android/pull/7555). The maintainers explained that they plan to rework the whole `mobile_app` integration and the notification system from scratch, and don't want to add another push path to the integration they intend to replace, so I closed the PR for now. UnifiedPush is being considered for that rework; progress is tracked in [home-assistant/android#7955](https://github.com/home-assistant/android/issues/7955).
 
 Until an official variant arrives, I use this build myself and keep it up to date with upstream. Bug reports and questions are welcome in the [issues](../../issues), and I'll respond. Once the official app supports UnifiedPush, this fork will point there and stop being maintained.
 
