@@ -19,7 +19,9 @@ private const val APPLICATION_ID = "io.homeassistant.companion.android"
  * out of this convention plugin.
  *
  * The application's `versionCode` can be set via the `VERSION_CODE` environment variable, and the
- * `APPLICATION_ID_SUFFIX` environment variable appends a suffix to the `release` application ID.
+ * `APPLICATION_ID_SUFFIX` environment variable appends a suffix to the `release` application ID. With a
+ * suffix, the `minimal` variants skip the Google Services processing, so no matching `google-services.json`
+ * client is needed.
  *
  * The `debugExtraResDir` Gradle property adds a resource directory to the `debug` build type only.
  * The E2E workflow uses it to build in the trust anchor of its per-run mTLS CA
@@ -90,6 +92,12 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                             "proguard-rules.pro",
                         )
                     }
+                }
+
+                if (System.getenv("APPLICATION_ID_SUFFIX") != null) {
+                    // google-services.json has no client for a suffixed ID. The minimal flavor doesn't use Firebase.
+                    tasks.matching { it.name.startsWith("processMinimal") && it.name.endsWith("GoogleServices") }
+                        .configureEach { enabled = false }
                 }
 
                 project.findProperty("debugExtraResDir")?.toString()?.takeIf { it.isNotBlank() }?.let { dir ->
