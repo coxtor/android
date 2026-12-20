@@ -44,6 +44,7 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
             apply(plugin = libs.plugins.google.services.getPluginId())
             AndroidCommonConventionPlugin().apply(target)
             AndroidComposeConventionPlugin().apply(target)
+            skipMinimalGoogleServicesForSuffixedId()
 
             extensions.configure<ApplicationExtension> {
                 namespace = APPLICATION_ID
@@ -94,16 +95,20 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                     }
                 }
 
-                if (System.getenv("APPLICATION_ID_SUFFIX") != null) {
-                    // google-services.json has no client for a suffixed ID. The minimal flavor doesn't use Firebase.
-                    tasks.matching { it.name.startsWith("processMinimal") && it.name.endsWith("GoogleServices") }
-                        .configureEach { enabled = false }
-                }
-
                 project.findProperty("debugExtraResDir")?.toString()?.takeIf { it.isNotBlank() }?.let { dir ->
                     sourceSets.getByName("debug").res.srcDir(file(dir))
                 }
             }
         }
+    }
+
+    /**
+     * `google-services.json` has no client for an ID with `APPLICATION_ID_SUFFIX`. The `minimal`
+     * flavor doesn't use Firebase, so its Google Services processing is skipped for such builds.
+     */
+    private fun Project.skipMinimalGoogleServicesForSuffixedId() {
+        if (System.getenv("APPLICATION_ID_SUFFIX") == null) return
+        tasks.matching { it.name.startsWith("processMinimal") && it.name.endsWith("GoogleServices") }
+            .configureEach { enabled = false }
     }
 }

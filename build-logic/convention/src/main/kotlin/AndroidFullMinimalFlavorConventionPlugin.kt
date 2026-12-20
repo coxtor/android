@@ -13,7 +13,8 @@ import org.gradle.kotlin.dsl.getByType
  * - Defining the `version` flavor dimension.
  * - Creating the `minimal` flavor with the application ID suffix `.minimal` and the version name suffix `-minimal`.
  * - Creating the `full` flavor with no application ID or version name suffix.
- * - Generating a list of all application IDs (including suffixes) into the `BuildConfig` as `APPLICATION_IDS`.
+ * - Generating a list of all application IDs (including suffixes) into the `BuildConfig` as `APPLICATION_IDS`,
+ *   led by the suffixed `minimal` ID when the `APPLICATION_ID_SUFFIX` environment variable is set.
  * - Targeting the `fullDebug` variant with the screenshot test suites of the module.
  *
  * This plugin expects the Android Application Gradle plugin to be applied to the project.
@@ -36,9 +37,12 @@ class AndroidFullMinimalFlavorConventionPlugin : Plugin<Project> {
                     }
 
                     // Generate a list of application ids into BuildConfig
-                    val values = productFlavors.joinToString {
-                        "\"${it.applicationId ?: defaultConfig.applicationId}${it.applicationIdSuffix}\""
+                    val ids = productFlavors.associate {
+                        it.name to "${it.applicationId ?: defaultConfig.applicationId}${it.applicationIdSuffix}"
                     }
+                    // A minimal release built with APPLICATION_ID_SUFFIX goes first, so NFC tags open it.
+                    val suffixedId = System.getenv("APPLICATION_ID_SUFFIX")?.let { suffix -> ids["minimal"] + suffix }
+                    val values = (listOfNotNull(suffixedId) + ids.values).joinToString { "\"$it\"" }
 
                     defaultConfig.buildConfigField("String[]", "APPLICATION_IDS", "{$values}")
                 }
