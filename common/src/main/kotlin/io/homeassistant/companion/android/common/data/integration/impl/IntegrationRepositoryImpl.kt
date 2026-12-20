@@ -1,5 +1,6 @@
 package io.homeassistant.companion.android.common.data.integration.impl
 
+import androidx.annotation.GuardedBy
 import androidx.annotation.VisibleForTesting
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
@@ -7,6 +8,7 @@ import io.homeassistant.companion.android.common.BuildConfig
 import io.homeassistant.companion.android.common.data.HomeAssistantVersion
 import io.homeassistant.companion.android.common.data.LocalStorage
 import io.homeassistant.companion.android.common.data.integration.Action
+import io.homeassistant.companion.android.common.data.integration.CloudPushTransport
 import io.homeassistant.companion.android.common.data.integration.DeviceRegistration
 import io.homeassistant.companion.android.common.data.integration.Entity
 import io.homeassistant.companion.android.common.data.integration.EntityChange
@@ -15,6 +17,9 @@ import io.homeassistant.companion.android.common.data.integration.IntegrationExc
 import io.homeassistant.companion.android.common.data.integration.IntegrationRepository
 import io.homeassistant.companion.android.common.data.integration.SensorRegistration
 import io.homeassistant.companion.android.common.data.integration.UpdateLocation
+import io.homeassistant.companion.android.common.data.integration.WebPushKeyRecord
+import io.homeassistant.companion.android.common.data.integration.WebPushKeyStorage
+import io.homeassistant.companion.android.common.data.integration.WebPushKeys
 import io.homeassistant.companion.android.common.data.integration.applyCompressedStateDiff
 import io.homeassistant.companion.android.common.data.integration.impl.entities.ActionRequest
 import io.homeassistant.companion.android.common.data.integration.impl.entities.CallServiceIntegrationRequest
@@ -61,6 +66,7 @@ import io.homeassistant.companion.android.di.qualifiers.NamedOsVersion
 import java.net.HttpURLConnection.HTTP_GONE
 import java.net.HttpURLConnection.HTTP_NOT_FOUND
 import java.net.HttpURLConnection.HTTP_OK
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -68,6 +74,8 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl
@@ -79,6 +87,171 @@ import timber.log.Timber
 private const val PUSH_URL = BuildConfig.PUSH_URL
 private const val RATE_LIMIT_URL = BuildConfig.RATE_LIMIT_URL
 
+// The cloud push registration is stored per device and not per server, so these three keys are
+// shared by every IntegrationRepositoryImpl and guarded by one lock.
+private const val PREF_PUSH_TOKEN = "push_token"
+
+// Only set while a transport other than CloudPushTransport.Firebase owns the push registration.
+private const val PREF_PUSH_URL = "push_url"
+
+// Points at the keys of the registered endpoint in the WebPushKeyStorage and holds no key material
+// itself. Only set while those keys exist.
+private const val PREF_PUSH_WEBPUSH_KEYS_REF = "push_webpush_keys_ref"
+
+/**
+ * Whether both describe the same transport, ignoring which URL an endpoint points at. Renewing the
+ * URL of an already registered endpoint is the same transport, switching to Firebase is not.
+ */
+private fun CloudPushTransport.isSameTransportAs(other: CloudPushTransport): Boolean = when (this) {
+    is CloudPushTransport.Endpoint -> other is CloudPushTransport.Endpoint
+    CloudPushTransport.Firebase -> other is CloudPushTransport.Firebase
+}
+
+/**
+ * The cloud push part of a registration, resolved against what is already stored.
+ *
+ * @property pushToken Token to register, `null` when no cloud push is registered.
+ * @property transport Transport to register.
+ * @property replacesStoredToken Whether [pushToken] has to replace the stored token. When it is
+ * `false` the stored token stays untouched, when it is `true` with a `null` [pushToken] the stored
+ * token is dropped.
+ */
+private data class ResolvedCloudPush(
+    val pushToken: MessagingToken?,
+    val transport: CloudPushTransport,
+    val replacesStoredToken: Boolean,
+)
+
+/**
+ * Resolves the cloud push part of this registration against the stored [storedToken] and
+ * [storedTransport].
+ *
+ * A push token belongs to exactly one transport, which gives two rules:
+ * - An update that does not declare a transport may not set the token of a registered
+ *   [CloudPushTransport.Endpoint], so a refreshed messaging token neither reaches nor replaces an
+ *   endpoint owned by another transport.
+ * - A stored token is only carried over while the transport stays the same. Switching between
+ *   Firebase and an endpoint without supplying a matching token therefore unregisters cloud push
+ *   instead of handing the previous transport's token to the new one. A new endpoint URL for an
+ *   already registered endpoint keeps the token, because it is the same registration.
+ */
+private fun DeviceRegistration.resolveCloudPushAgainst(
+    storedToken: MessagingToken?,
+    storedTransport: CloudPushTransport,
+): ResolvedCloudPush {
+    val transport = cloudPush ?: storedTransport
+    val keepsTransport = transport.isSameTransportAs(storedTransport)
+    val updateOwnsToken = cloudPush != null || storedTransport !is CloudPushTransport.Endpoint
+    val updatedToken = pushToken?.takeIf { updateOwnsToken }
+
+    return ResolvedCloudPush(
+        pushToken = updatedToken ?: storedToken?.takeIf { keepsTransport },
+        transport = transport,
+        replacesStoredToken = updatedToken != null || !keepsTransport,
+    )
+}
+
+/**
+ * The keys of the endpoint registered at [url], reproduced for every registration that resolves
+ * against what is stored. `null` while they are not available, which is then what gets registered.
+ *
+ * They are only returned while [reference] and [url] still match what the record was stored for.
+ * Neither the endpoint nor the token identifies them on its own: a subscription can renew its keys
+ * while both of them stay exactly the same.
+ */
+private suspend fun WebPushKeyStorage.registeredKeys(reference: String?, url: String): WebPushKeys? {
+    if (reference == null) return null
+    return get(WebPushKeyRecord.REGISTERED, reference, url)
+}
+
+/**
+ * Stores the keys of [endpoint] and returns the reference to put next to the token and the URL, or
+ * `null` when this registration has no keys.
+ *
+ * The record is written before the reference that will point at it, so a process death between the
+ * two can only leave a record nothing references. [previousReference] is reused while it still
+ * resolves to exactly these keys for this endpoint, which keeps an unrelated registration update
+ * from rewriting protected storage, and a new one is minted as soon as anything about the keys or
+ * the endpoint differs.
+ */
+private suspend fun WebPushKeyStorage.publishRegisteredKeys(
+    endpoint: CloudPushTransport.Endpoint?,
+    previousReference: String?,
+): String? {
+    val keys = endpoint?.webPushKeys ?: return null
+    val unchanged = previousReference != null &&
+        get(WebPushKeyRecord.REGISTERED, previousReference, endpoint.url) == keys
+    return if (unchanged) {
+        previousReference
+    } else {
+        UUID.randomUUID().toString().also { put(WebPushKeyRecord.REGISTERED, it, endpoint.url, keys) }
+    }
+}
+
+/**
+ * Stores the cloud push part of [resolvedCloudPush], with the token, the endpoint URL and the
+ * reference to the keys in one transaction: they describe a single registration, so neither a reader
+ * nor a process death may see or keep one of them without the others.
+ *
+ * Cloud push is stored exactly while there is a token to send, which is what [toAppData] sends, so
+ * an endpoint never ends up stored without the token owning it. The token key is left out of the
+ * update while the stored token stays untouched, see [ResolvedCloudPush.replacesStoredToken].
+ *
+ * The keys themselves cannot share that transaction, because they live in protected storage. Only
+ * the reference does, and a read has to prove that reference before it uses the keys, so the two
+ * stores can disagree about whether the keys exist but never about which endpoint they belong to.
+ */
+private suspend fun persistCloudPush(
+    localStorage: LocalStorage,
+    webPushKeyStorage: WebPushKeyStorage,
+    resolvedCloudPush: ResolvedCloudPush,
+) {
+    val pushToken = resolvedCloudPush.pushToken?.value?.takeIf { it.isNotBlank() }
+    val endpoint = (resolvedCloudPush.transport as? CloudPushTransport.Endpoint)
+        ?.takeIf { pushToken != null }
+    val previousKeysReference = localStorage.getString(PREF_PUSH_WEBPUSH_KEYS_REF)
+    val keysReference = webPushKeyStorage.publishRegisteredKeys(endpoint, previousKeysReference)
+    localStorage.putStrings(
+        buildMap {
+            if (resolvedCloudPush.replacesStoredToken) {
+                put(PREF_PUSH_TOKEN, pushToken)
+            }
+            put(PREF_PUSH_URL, endpoint?.url)
+            put(PREF_PUSH_WEBPUSH_KEYS_REF, keysReference)
+        },
+    )
+    if (keysReference == null && previousKeysReference != null) {
+        // Nothing references the record any more, so the keys of the registration that was just
+        // replaced can go. This runs after the reference is gone rather than before, so a process
+        // death in between can only leave a record that no read would return.
+        webPushKeyStorage.clear(WebPushKeyRecord.REGISTERED)
+    }
+}
+
+/**
+ * The cloud push part of `app_data`, empty while there is no token to send.
+ *
+ * Home Assistant only accepts `push_url` and `push_token` together and rejects a blank URL, so both
+ * are omitted as long as there is nothing to register. [builtInPushUrl] is the push proxy built into
+ * the app, which is where the Firebase transport points.
+ */
+private fun ResolvedCloudPush.toAppData(builtInPushUrl: String): Map<String, Any> {
+    if (pushToken.isNullOrBlank()) return emptyMap()
+    val endpoint = transport as? CloudPushTransport.Endpoint
+    return buildMap {
+        put("push_url", endpoint?.url ?: builtInPushUrl)
+        put("push_token", pushToken)
+        // The recipient keys of the subscription, sent so that a sender can address it as RFC 8291
+        // describes. Home Assistant currently posts the notification unencrypted and ignores them,
+        // see https://github.com/home-assistant/core/blob/dev/homeassistant/components/mobile_app/notify.py.
+        // Only an endpoint ever has them: the push proxy built into the app is not a WebPush
+        // subscription, so the Firebase transport never sends them.
+        endpoint?.webPushKeys?.let { keys ->
+            put("push_webpush_keys", mapOf("p256dh" to keys.p256dh, "auth" to keys.auth))
+        }
+    }
+}
+
 class IntegrationRepositoryImpl @AssistedInject constructor(
     private val integrationService: IntegrationService,
     private val serverManager: ServerManager,
@@ -88,6 +261,17 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
     @NamedModel private val model: String,
     @NamedOsVersion private val osVersion: String,
     @NamedDeviceId private val deviceId: String,
+    /**
+     * Serializes a whole registration update so that the resolved cloud push state still matches
+     * what is stored once the server has answered. Shared by every server, see
+     * [io.homeassistant.companion.android.common.data.integration.IntegrationRepositoryFactory].
+     */
+    private val cloudPushRegistrationMutex: Mutex,
+    /**
+     * Protected storage of the keys of the registered endpoint. They are kept out of
+     * [localStorage], which only holds the reference that points at them.
+     */
+    private val webPushKeyStorage: WebPushKeyStorage,
 ) : IntegrationRepository {
 
     companion object {
@@ -97,9 +281,6 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
 
         // Note: _not_ server-specific
         private const val PREF_APP_VERSION = "app_version"
-
-        // Note: _not_ server-specific
-        private const val PREF_PUSH_TOKEN = "push_token"
 
         // Note: _not_ server-specific
         private const val PREF_ORPHANED_THREAD_BORDER_AGENT_IDS = "orphaned_thread_border_agent_ids"
@@ -129,7 +310,19 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
     private var appActive = false
 
     override suspend fun registerDevice(deviceRegistration: DeviceRegistration) {
-        val request = createUpdateRegistrationRequest(deviceRegistration)
+        cloudPushRegistrationMutex.withLock {
+            registerDeviceUnderLock(deviceRegistration)
+        }
+    }
+
+    /**
+     * Registers the device without taking [cloudPushRegistrationMutex], so that the re-registration
+     * of a broken registration can run while the update that detected it still holds the lock.
+     */
+    @GuardedBy("cloudPushRegistrationMutex")
+    private suspend fun registerDeviceUnderLock(deviceRegistration: DeviceRegistration) {
+        val resolvedCloudPush = resolveCloudPush(deviceRegistration)
+        val request = createUpdateRegistrationRequest(deviceRegistration, resolvedCloudPush)
         request.appId = APP_ID
         request.appName = APP_NAME
         request.osName = OS_NAME
@@ -149,39 +342,52 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
                 serverManager.authenticationRepository(serverId).buildBearerToken(),
                 request,
             )
-        try {
-            persistDeviceRegistration(deviceRegistration)
-            serverManager.updateServer(serverId) {
-                connection {
-                    webhookId = response.webhookId
-                    cloudhookUrl = response.cloudhookUrl
-                    cloudUrl = response.remoteUiUrl
-                    useCloud = response.remoteUiUrl != null
-                    secret = response.secret
-                }
+        // What the server was just told has to be stored or reported, never silently dropped. The
+        // webhook comes first, so that a failure below still leaves this device pointing at the
+        // registration that works and the next attempt updates it instead of creating a second one.
+        serverManager.updateServer(serverId) {
+            connection {
+                webhookId = response.webhookId
+                cloudhookUrl = response.cloudhookUrl
+                cloudUrl = response.remoteUiUrl
+                useCloud = response.remoteUiUrl != null
+                secret = response.secret
             }
+        }
+        // The push token, the endpoint and the reference to its keys describe the registration that
+        // now exists on the server. Swallowing a failure here would leave the app unable to
+        // reproduce it, with nothing retrying, so this propagates to the caller.
+        persistDeviceRegistration(deviceRegistration, resolvedCloudPush)
+        try {
             getConfig() // To get version, name, etc stored
             webSocketRepository().getCurrentUser() // To get user info stored
         } catch (e: Exception) {
-            Timber.e(e, "Unable to save device registration")
+            // Both only refresh information that is fetched again later, so the registration counts
+            // as done without them.
+            Timber.e(e, "Unable to load the server details after registering the device")
         }
     }
 
     override suspend fun updateRegistration(deviceRegistration: DeviceRegistration, allowReregistration: Boolean) {
-        val request = RegisterDeviceIntegrationRequest(createUpdateRegistrationRequest(deviceRegistration))
-        val response = callUpdateRegistration(request)
-        // The server should return a body with the registration, but might return:
-        // 200 with empty body for broken direct webhook
-        // 404 for broken cloudhook
-        // 410 for missing config entry
-        if (response.code() == HTTP_OK && response.body()?.contentLength() == 0L) {
-            Timber.w("update_registration returned empty body")
-            maybeReregisterDeviceOnFailedUpdate(deviceRegistration, allowReregistration)
-        } else if (response.code() == HTTP_NOT_FOUND || response.code() == HTTP_GONE) {
-            Timber.w("update_registration returned HTTP ${response.code()}")
-            maybeReregisterDeviceOnFailedUpdate(deviceRegistration, allowReregistration)
-        } else {
-            persistDeviceRegistration(deviceRegistration)
+        cloudPushRegistrationMutex.withLock {
+            val resolvedCloudPush = resolveCloudPush(deviceRegistration)
+            val request = RegisterDeviceIntegrationRequest(
+                createUpdateRegistrationRequest(deviceRegistration, resolvedCloudPush),
+            )
+            val response = callUpdateRegistration(request)
+            // The server should return a body with the registration, but might return:
+            // 200 with empty body for broken direct webhook
+            // 404 for broken cloudhook
+            // 410 for missing config entry
+            if (response.code() == HTTP_OK && response.body()?.contentLength() == 0L) {
+                Timber.w("update_registration returned empty body")
+                maybeReregisterDeviceOnFailedUpdate(deviceRegistration, allowReregistration)
+            } else if (response.code() == HTTP_NOT_FOUND || response.code() == HTTP_GONE) {
+                Timber.w("update_registration returned HTTP ${response.code()}")
+                maybeReregisterDeviceOnFailedUpdate(deviceRegistration, allowReregistration)
+            } else {
+                persistDeviceRegistration(deviceRegistration, resolvedCloudPush)
+            }
         }
     }
 
@@ -211,6 +417,7 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
         }
     }
 
+    // Runs while updateRegistration holds cloudPushRegistrationMutex.
     private suspend fun maybeReregisterDeviceOnFailedUpdate(
         deviceRegistration: DeviceRegistration,
         allowReregistration: Boolean,
@@ -218,7 +425,7 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
         if (allowReregistration) {
             Timber.w("Device registration broken and reregistration allowed, reregistering")
             try {
-                registerDevice(deviceRegistration)
+                registerDeviceUnderLock(deviceRegistration)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -229,24 +436,58 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
         }
     }
 
-    private suspend fun getRegistration(): DeviceRegistration {
+    override suspend fun getRegistration(): DeviceRegistration {
         return DeviceRegistration(
-            localStorage.getString(PREF_APP_VERSION)?.let { AppVersion.from(rawVersion = it) },
-            server().deviceName,
-            localStorage.getString(PREF_PUSH_TOKEN)?.let { MessagingToken(it) },
+            appVersion = localStorage.getString(PREF_APP_VERSION)?.let { AppVersion.from(rawVersion = it) },
+            deviceName = server().deviceName,
+            pushToken = localStorage.getString(PREF_PUSH_TOKEN)?.let { MessagingToken(it) },
+            cloudPush = storedCloudPushTransport(),
         )
     }
 
-    private suspend fun persistDeviceRegistration(deviceRegistration: DeviceRegistration) {
+    /**
+     * The registered transport. A stored push endpoint identifies its own transport, because
+     * Firebase never stores one and uses [PUSH_URL] instead.
+     */
+    private suspend fun storedCloudPushTransport(): CloudPushTransport {
+        val url = localStorage.getString(PREF_PUSH_URL)
+        if (url.isNullOrBlank()) return CloudPushTransport.Firebase
+        val reference = localStorage.getString(PREF_PUSH_WEBPUSH_KEYS_REF)
+        return CloudPushTransport.Endpoint(url, webPushKeyStorage.registeredKeys(reference, url))
+    }
+
+    private suspend fun resolveCloudPush(deviceRegistration: DeviceRegistration): ResolvedCloudPush =
+        deviceRegistration.resolveCloudPushAgainst(
+            storedToken = localStorage.getString(PREF_PUSH_TOKEN)?.let { MessagingToken(it) },
+            storedTransport = storedCloudPushTransport(),
+        )
+
+    /**
+     * Stores what [resolvedCloudPush] resolved to, with the token and the endpoint URL in one
+     * transaction: they describe a single registration, so neither a reader nor a process death may
+     * see or keep one without the other.
+     *
+     * Cloud push is stored exactly while there is a token to send, which is what
+     * [createUpdateRegistrationRequest] sends. An endpoint URL therefore never ends up stored
+     * without the token owning it. The token key is left out of the update while the stored token
+     * stays untouched, see [ResolvedCloudPush.replacesStoredToken].
+     *
+     * The keys of the endpoint cannot share that transaction, because they live in protected
+     * storage. What is in the transaction is the reference that points at them, and a read has to
+     * prove that reference before it uses the keys, so the two stores can disagree about whether the
+     * keys exist but never about which endpoint they belong to.
+     */
+    private suspend fun persistDeviceRegistration(
+        deviceRegistration: DeviceRegistration,
+        resolvedCloudPush: ResolvedCloudPush,
+    ) {
         if (deviceRegistration.appVersion != null) {
             localStorage.putString(PREF_APP_VERSION, deviceRegistration.appVersion.toString())
         }
         if (deviceRegistration.deviceName != null) {
             serverManager.updateServer(serverId) { deviceName = deviceRegistration.deviceName }
         }
-        deviceRegistration.pushToken?.let {
-            localStorage.putString(PREF_PUSH_TOKEN, it.value)
-        }
+        persistCloudPush(localStorage, webPushKeyStorage, resolvedCloudPush)
     }
 
     override suspend fun deletePreferences() {
@@ -269,7 +510,7 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
         }
         localStorage.remove("${serverId}_$PREF_THREAD_BORDER_AGENT_IDS")
 
-        // app version and push token are device-specific
+        // app version, push token and push endpoint are device-specific
     }
 
     override suspend fun renderTemplate(template: String, variables: Map<String, String>): String? {
@@ -365,6 +606,12 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
     override suspend fun setTrusted(trusted: Boolean) = localStorage.putBoolean("${serverId}_$PREF_TRUSTED", trusted)
 
     override suspend fun getNotificationRateLimits(): RateLimitResponse {
+        // The rate limits belong to the push proxy built into the app, so they only describe a
+        // registration Firebase owns. While an endpoint is registered the stored token belongs to
+        // that endpoint's transport and must not be sent here, and the limits would be meaningless.
+        if (storedCloudPushTransport() is CloudPushTransport.Endpoint) {
+            throw IntegrationException("No notification rate limits while a push endpoint is registered")
+        }
         val pushToken = localStorage.getString(PREF_PUSH_TOKEN) ?: ""
         val requestBody = RateLimitRequest(pushToken)
 
@@ -733,14 +980,15 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
     private suspend fun <T> tryOnUrls(requestName: String, action: suspend (HttpUrl) -> T): T =
         tryOnUrls(urls = connectionStateProvider().getApiUrls(), requestName = requestName, action = action)
 
-    private suspend fun createUpdateRegistrationRequest(deviceRegistration: DeviceRegistration): RegisterDeviceRequest {
+    private suspend fun createUpdateRegistrationRequest(
+        deviceRegistration: DeviceRegistration,
+        resolvedCloudPush: ResolvedCloudPush,
+    ): RegisterDeviceRequest {
         val oldDeviceRegistration = getRegistration()
-        val pushToken = deviceRegistration.pushToken ?: oldDeviceRegistration.pushToken
 
-        val appData = mutableMapOf<String, Any>("push_websocket_channel" to deviceRegistration.pushWebsocket)
-        if (!pushToken.isNullOrBlank()) {
-            appData["push_url"] = PUSH_URL
-            appData["push_token"] = pushToken
+        val appData = buildMap<String, Any> {
+            put("push_websocket_channel", deviceRegistration.pushWebsocket)
+            putAll(resolvedCloudPush.toAppData(PUSH_URL))
         }
 
         return RegisterDeviceRequest(

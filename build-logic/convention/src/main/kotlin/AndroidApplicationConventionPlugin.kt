@@ -18,7 +18,8 @@ private const val APPLICATION_ID = "io.homeassistant.companion.android"
  * if extensive overrides are required, it may indicate that the configuration should be moved
  * out of this convention plugin.
  *
- * The application's `versionCode` can be set via the `VERSION_CODE` environment variable.
+ * The application's `versionCode` can be set via the `VERSION_CODE` environment variable, and the
+ * `APPLICATION_ID_SUFFIX` environment variable appends a suffix to the `release` application ID.
  *
  * The `debugExtraResDir` Gradle property adds a resource directory to the `debug` build type only.
  * The E2E workflow uses it to build in the trust anchor of its per-run mTLS CA
@@ -80,6 +81,7 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                         isDebuggable = false
                         isJniDebuggable = false
                         signingConfig = signingConfigs.getByName("release")
+                        System.getenv("APPLICATION_ID_SUFFIX")?.let { suffix -> applicationIdSuffix = suffix }
                         optimization {
                             enable = true
                         }
