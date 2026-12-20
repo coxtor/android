@@ -17,6 +17,21 @@ Download the APK from the [releases](../../releases). It is the `minimal` flavor
 - needs a UnifiedPush distributor app on the phone; pick it under Settings in the app
 - works with a stock Home Assistant server, which must be able to reach your distributor's push server
 
+## Building it yourself
+
+You don't have to trust my key: you can build and sign the app yourself. You need JDK 21 and the Android SDK.
+
+```bash
+git clone https://github.com/coxtor/homeassistant-unifiedpush && cd homeassistant-unifiedpush
+cp .github/mock-google-services.json app/google-services.json
+keytool -genkeypair -keystore my.jks -alias me -keyalg RSA -keysize 4096 -validity 10000
+APPLICATION_ID_SUFFIX=.unifiedpush VERSION_CODE=$(date +%Y%m%d%H) \
+KEYSTORE_PATH=$PWD/my.jks KEYSTORE_ALIAS=me KEYSTORE_PASSWORD=... KEYSTORE_ALIAS_PASSWORD=... \
+./gradlew :app:assembleMinimalRelease
+```
+
+The APK ends up in `app/build/outputs/apk/minimal/release/`. A build signed with your own key can't update one signed with mine (or the other way round), so switching between them means uninstalling and setting the app up again.
+
 Everything below is the upstream README.
 
 ---
